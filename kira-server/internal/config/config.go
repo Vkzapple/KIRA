@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +24,9 @@ type Config struct {
 	SupabaseBucket      string
 	PlantName           string
 	AIServiceURL        string
+	RadioEnabled        bool
+	RadioPort           string
+	RadioBaud           int
 }
 
 // Load membaca konfigurasi dari .env / environment lalu memvalidasinya.
@@ -46,6 +50,9 @@ func Load() (Config, error) {
 		SupabaseBucket:      env("SUPABASE_BUCKET", "kira-snapshots"),
 		PlantName:           env("PLANT_NAME", "Cabai (A1)"),
 		AIServiceURL:        normalizeURL(env("AI_SERVICE_URL", "")),
+		RadioEnabled:        envBool("RADIO_ENABLED", false),
+		RadioPort:           env("RADIO_PORT", ""),
+		RadioBaud:           envInt("RADIO_BAUD", 921600),
 	}
 	return c, c.Validate()
 }
@@ -98,6 +105,15 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if c.RadioEnabled {
+		if c.RadioPort == "" {
+			problems = append(problems, "RADIO_PORT wajib diisi bila RADIO_ENABLED=true (mis. /dev/ttyUSB0 atau COM5)")
+		}
+		if c.RadioBaud < 9600 || c.RadioBaud > 4000000 {
+			problems = append(problems, "RADIO_BAUD harus antara 9600 dan 4000000")
+		}
+	}
+
 	if len(problems) == 0 {
 		return nil
 	}
@@ -132,6 +148,30 @@ func duration(v string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on", "ya":
+		return true
+	case "0", "false", "no", "off", "tidak":
+		return false
+	default:
+		return fallback
+	}
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
 }
 
 // normalizeURL menambahkan skema kalau lupa ditulis (mis. "xxx.up.railway.app").

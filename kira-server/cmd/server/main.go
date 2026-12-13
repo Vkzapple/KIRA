@@ -15,6 +15,7 @@ import (
 	"kira/server/internal/config"
 	"kira/server/internal/httpapi"
 	"kira/server/internal/model"
+	"kira/server/internal/radio"
 	"kira/server/internal/session"
 	"kira/server/internal/store"
 	"kira/server/internal/ws"
@@ -67,6 +68,12 @@ func main() {
 
 	go persistTelemetry(ctx, logger, st, telemetryCh)
 	go cleanupSessions(ctx, sessions)
+
+	if cfg.RadioEnabled {
+		tr := radio.New(cfg.RadioPort, cfg.RadioBaud, logger, hub)
+		go tr.Run(ctx)
+		logger.Info("jembatan radio NRF24 aktif", "port", cfg.RadioPort, "baud", cfg.RadioBaud)
+	}
 
 	cal, err := calibration.New(
 		filepath.Join(cfg.DataDir, "calibration"),

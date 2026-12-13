@@ -50,6 +50,11 @@ type Hub struct {
 	hasLatest  bool
 	lastSeen   map[string]time.Time
 	deviceInfo map[string]model.Device
+	// deviceBoot menyimpan ID boot terakhir tiap device. Dipakai untuk
+	// membedakan heartbeat hello dari device yang baru reboot, supaya
+	// mapping tidak dikirim ulang tiap 5 detik tetapi tetap dikirim setelah
+	// robot restart (koneksi radio tetap terlihat hidup di sisi gateway).
+	deviceBoot map[string]string
 
 	// Status kamera dikelola terpisah supaya telemetry Dev tidak menimpanya.
 	camOnline bool
@@ -75,9 +80,25 @@ type Client struct {
 	role     Role
 	deviceID string
 
+	// radio dikelola oleh transport NRF24 (bukan WebSocket). Bila terisi,
+	// writePump memakai jalur ini sebagai ganti c.conn.
+	radio func([]byte) error
+
 	sendMu sync.Mutex
 	closed bool
 	send   chan []byte
+}
+
+// IsRadio melaporkan apakah client ini terhubung lewat gateway radio.
+func (c *Client) IsRadio() bool {
+	return c.radio != nil
+}
+
+// Closed melaporkan apakah kanal kirim client sudah ditutup.
+func (c *Client) Closed() bool {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	return c.closed
 }
 
 func NewHub(log *slog.Logger, origins []string, hooks Hooks) *Hub {
@@ -89,6 +110,7 @@ func NewHub(log *slog.Logger, origins []string, hooks Hooks) *Hub {
 		devices:    make(map[string]*Client),
 		lastSeen:   make(map[string]time.Time),
 		deviceInfo: make(map[string]model.Device),
+		deviceBoot: make(map[string]string),
 	}
 	h.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
@@ -143,6 +165,38 @@ func (h *Hub) ServeDevice(w http.ResponseWriter, r *http.Request) {
 	c.readPump()
 }
 
+// AttachRadio mendaftarkan device virtual yang bicara lewat gateway NRF24.
+// Pesan dari robot disuntikkan lewat FeedRadio; perintah dari dashboard
+// dikirim lewat fungsi send (frame serial ke gateway).
+func (h *Hub) AttachRadio(send func([]byte) error) *Client {
+	c := &Client{
+		hub:   h,
+		role:  RoleDevice,
+		radio: send,
+		send:  make(chan []byte, sendBuffer),
+	}
+	h.register(c)
+	go c.writePump()
+	return c
+}
+
+// FeedRadio meneruskan satu pesan JSON utuh dari robot ke hub, seolah-olah
+// pesan itu datang dari koneksi WebSocket.
+func (h *Hub) FeedRadio(c *Client, data []byte) {
+	if c == nil {
+		return
+	}
+	h.handleMessage(c, data)
+}
+
+// DetachRadio memutus device virtual radio dan menyiarkan status offline.
+func (h *Hub) DetachRadio(c *Client) {
+	if c == nil {
+		return
+	}
+	h.unregister(c)
+}
+
 func (h *Hub) register(c *Client) {
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
@@ -160,6 +214,9 @@ func (h *Hub) unregister(c *Client) {
 	isCurrent := deviceID != "" && h.devices[deviceID] == c
 	if isCurrent {
 		delete(h.devices, deviceID)
+	}
+	if !c.IsRadio() {
+		delete(h.deviceBoot, deviceID)
 	}
 	last := h.lastSeen[deviceID]
 	info := h.deviceInfo[deviceID]
@@ -181,7 +238,9 @@ func (h *Hub) unregister(c *Client) {
 	h.mu.Unlock()
 
 	c.closeSend()
-	_ = c.conn.Close()
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
 
 	if camGone {
 		h.broadcast(map[string]any{"type": "telemetry", "telemetry": camState, "deviceOnline": len(h.devices) > 0})
@@ -198,7 +257,7 @@ func (h *Hub) unregister(c *Client) {
 			"lastSeen":         last.UTC(),
 		})
 	}
-	h.log.Info("ws client keluar", "role", c.role, "device", deviceID)
+	h.log.Info("client keluar", "role", c.role, "device", deviceID, "radio", c.radio != nil)
 }
 
 // controllerOnlineLocked melaporkan apakah ESP32 Dev (bukan CAM) terhubung.
@@ -419,6 +478,23 @@ func (h *Hub) touch(c *Client) {
 	h.mu.Unlock()
 }
 
+// helloState menentukan apakah hello ini berasal dari device baru atau device
+// yang baru reboot. ID boot (kalau dikirim firmware) membedakan reboot dari
+// heartbeat biasa.
+func (h *Hub) helloState(c *Client, deviceID, boot string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	bound := deviceID != "" && c.deviceID == deviceID && h.devices[deviceID] == c
+	if deviceID == "" {
+		return !bound
+	}
+	if boot != "" && h.deviceBoot[deviceID] != boot {
+		h.deviceBoot[deviceID] = boot
+		return true // device baru atau baru reboot
+	}
+	return !bound
+}
+
 func (h *Hub) bindDevice(c *Client, deviceID string, info model.Device) {
 	deviceID = sanitizeID(deviceID)
 	if deviceID == "" {
@@ -429,6 +505,11 @@ func (h *Hub) bindDevice(c *Client, deviceID string, info model.Device) {
 	info.LastSeen = now
 
 	h.mu.Lock()
+	if _, ok := h.clients[c]; !ok {
+		// Client sudah dilepas (mis. radio putus) saat hello diproses.
+		h.mu.Unlock()
+		return
+	}
 	c.deviceID = deviceID
 	h.devices[deviceID] = c
 	h.lastSeen[deviceID] = now
@@ -516,21 +597,28 @@ func (h *Hub) handleDevice(c *Client, data []byte, typ string) {
 			Kind     string `json:"kind"`
 			Firmware string `json:"firmware"`
 			IP       string `json:"ip"`
+			Boot     string `json:"boot"`
 		}
 		_ = json.Unmarshal(data, &hello)
-		h.bindDevice(c, hello.DeviceID, model.Device{
-			Name:     hello.Name,
-			Kind:     hello.Kind,
-			Firmware: hello.Firmware,
-			IP:       hello.IP,
-		})
+		devID := sanitizeID(hello.DeviceID)
+		fresh := h.helloState(c, devID, hello.Boot)
+		if fresh {
+			h.bindDevice(c, hello.DeviceID, model.Device{
+				Name:     hello.Name,
+				Kind:     hello.Kind,
+				Firmware: hello.Firmware,
+				IP:       hello.IP,
+			})
+		}
 		c.enqueue(map[string]any{
 			"type":       "hello_ack",
-			"deviceId":   sanitizeID(hello.DeviceID),
+			"deviceId":   devID,
 			"serverTime": time.Now().UTC(),
 		})
-		// CAM tidak memakai mapping dan frame-nya bisa besar; cukup controller.
-		if !isCamKind(hello.Kind) {
+		// Mapping hanya dikirim saat device baru terikat. Firmware radio
+		// mengirim hello berkala sebagai heartbeat; jangan kirim ulang
+		// mapping 32 KB setiap kali hello.
+		if fresh && !isCamKind(hello.Kind) {
 			if msg, ok := h.mappingMessage(); ok {
 				c.enqueueRaw(msg)
 			}
@@ -678,6 +766,19 @@ func (c *Client) readPump() {
 }
 
 func (c *Client) writePump() {
+	if c.radio != nil {
+		// Device radio: tidak ada ping/pong WebSocket. Setiap pesan dikirim
+		// sebagai satu frame utuh ke gateway.
+		for msg := range c.send {
+			if err := c.radio(msg); err != nil {
+				c.hub.log.Warn("radio kirim gagal", "device", c.deviceID, "err", err)
+				c.hub.unregister(c)
+				return
+			}
+		}
+		return
+	}
+
 	ticker := time.NewTicker(pingPeriod)
 	defer func() {
 		ticker.Stop()
